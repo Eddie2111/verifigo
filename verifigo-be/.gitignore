@@ -69,3 +69,4 @@ secrets.json
 TestResults/
 coverage/
 artifacts/
+*.md
