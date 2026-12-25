@@ -82,7 +82,8 @@ namespace verifigo_be.Modules.Identity
                 var refreshToken = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64));
                 var refreshFamilyId = Guid.NewGuid();
                 // DB execution: store SHA-256 hash of refreshToken + refreshFamilyId + ActiveTenantId in RefreshTokens / UserSessions; record SecurityEvent.
-
+                db.Users.Add(user);
+                await db.SaveChangesAsync(ct);
                 SetRefreshCookie(res, refreshToken, now.AddDays(14));
 
                 return Results.Created("/api/auth/register", new AuthSessionDemoResponse(
