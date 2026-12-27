@@ -30,7 +30,8 @@ namespace verifigo_be.Modules.Identity
                 var expiresAt = now.AddMinutes(15);
                 var email = req.Email.Trim().ToLowerInvariant();
                 var createOrg = req.CreateOrganization != false;
-                var user = new User{
+                var user = new User
+                {
                     Id = Guid.NewGuid(),
                     Email = req.Email.Trim().ToLowerInvariant(),
                     IsVerified = false,
@@ -39,6 +40,9 @@ namespace verifigo_be.Modules.Identity
                 };
 
                 // DB execution: check if a User with this normalized email already exists; return 409 Conflict if found.
+                var exists = await db.Users.AnyAsync(u => u.Email == email, ct);
+                if (exists)
+                    return Results.Conflict(new { Error = "An account with this email already exists." });
 
                 // DB execution: hash req.Password (ASP.NET Core Identity PasswordHasher<User>) and persist User (IsVerified = false, Status = "PENDING_VERIFICATION").
                 user.PasswordHash = passwordHasher.HashPassword(user, req.Password);
@@ -104,26 +108,51 @@ namespace verifigo_be.Modules.Identity
                 ));
             });
 
-            auth.MapPost("/login", static ([FromBody] LoginDemoRequest? req, HttpResponse res) =>
+            auth.MapPost("/login", static async (
+                [FromBody] LoginDemoRequest? req,
+                HttpResponse res,
+                AppDbContext db,
+                IPasswordHasher<User> passwordHasher,
+                CancellationToken ct) =>
             {
+                if (string.IsNullOrWhiteSpace(req?.Email) || string.IsNullOrWhiteSpace(req?.Password))
+                    return Results.BadRequest(new { Error = "Email and password are required." });
+
+                var email = req.Email.Trim().ToLowerInvariant();
+                var user = await db.Users.SingleOrDefaultAsync(u => u.Email == email, ct);
+                if (user is null)
+                    return Results.Unauthorized();
+
+                var verifyResult = passwordHasher.VerifyHashedPassword(user, user.PasswordHash, req.Password);
+                if (verifyResult == PasswordVerificationResult.Failed)
+                    return Results.Unauthorized();
+
+                if (verifyResult == PasswordVerificationResult.SuccessRehashNeeded)
+                {
+                    user.PasswordHash = passwordHasher.HashPassword(user, req.Password);
+                    await db.SaveChangesAsync(ct);
+                }
+
                 var now = DateTimeOffset.UtcNow;
                 var expiresAt = now.AddMinutes(15);
-                var activeTenantId = req?.TenantId ?? DemoTenantId;
+                var activeTenantId = req.TenantId ?? DemoTenantId;
                 var isSecondary = activeTenantId == SecondaryTenantId;
                 var role = isSecondary ? "ACCOUNTANT" : "OWNER";
                 var permissions = isSecondary ? AccountantPermissions : OwnerPermissions;
+                var accessToken = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64));
+                var refreshToken = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64));
 
-                SetRefreshCookie(res, "demo-refresh-token", now.AddDays(14));
+                SetRefreshCookie(res, refreshToken, now.AddDays(14));
 
                 return Results.Ok(new AuthSessionDemoResponse(
-                    AccessToken: "demo-access-token",
-                    RefreshToken: "demo-refresh-token",
+                    AccessToken: accessToken,
+                    RefreshToken: refreshToken,
                     ExpiresAt: expiresAt,
                     User: new UserSummaryDemo(
-                        Id: Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
-                        Email: req?.Email?.Trim().ToLowerInvariant() ?? "demo@verifigo.co.nz",
-                        IsVerified: true,
-                        Status: "ACTIVE"
+                        Id: user.Id,
+                        Email: user.Email,
+                        IsVerified: user.IsVerified,
+                        Status: user.Status
                     ),
                     ActiveTenantId: activeTenantId,
                     Role: role,
@@ -132,7 +161,7 @@ namespace verifigo_be.Modules.Identity
                     Memberships:
                     [
                         new MembershipSummaryDemo(DemoTenantId, "Demo NZ Accounting Ltd", "NZ", "ACTIVE", "OWNER", "ACTIVE"),
-                        new MembershipSummaryDemo(SecondaryTenantId, "Otahuhu Retail Group", "NZ", "ACTIVE", "ACCOUNTANT", "ACTIVE")
+            new MembershipSummaryDemo(SecondaryTenantId, "Otahuhu Retail Group", "NZ", "ACTIVE", "ACCOUNTANT", "ACTIVE")
                     ]
                 ));
             });
