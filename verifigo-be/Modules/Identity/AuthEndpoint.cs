@@ -1,3 +1,5 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -21,6 +23,7 @@ namespace verifigo_be.Modules.Identity
                 HttpResponse res,
                 AppDbContext db,
                 IPasswordHasher<User> passwordHasher,
+                ITokenService tokenService,
                 CancellationToken ct) =>
             {
                 if (string.IsNullOrWhiteSpace(req?.Email) || string.IsNullOrWhiteSpace(req?.Password))
@@ -84,6 +87,7 @@ namespace verifigo_be.Modules.Identity
 
                 // DB execution: generate cryptographic email verification token, store its SHA-256 hash in EmailVerificationTokens, and dispatch email.
                 var refreshToken = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64));
+                var accessToken = tokenService.CreateAccessToken(user, activeTenantId, role, expiresAt);
                 var refreshFamilyId = Guid.NewGuid();
                 // DB execution: store SHA-256 hash of refreshToken + refreshFamilyId + ActiveTenantId in RefreshTokens / UserSessions; record SecurityEvent.
                 db.Users.Add(user);
@@ -91,7 +95,7 @@ namespace verifigo_be.Modules.Identity
                 SetRefreshCookie(res, refreshToken, now.AddDays(14));
 
                 return Results.Created("/api/auth/register", new AuthSessionDemoResponse(
-                    AccessToken: "demo-access-token",
+                    AccessToken: accessToken,
                     RefreshToken: refreshToken,
                     ExpiresAt: expiresAt,
                     User: new UserSummaryDemo(
@@ -113,6 +117,7 @@ namespace verifigo_be.Modules.Identity
                 HttpResponse res,
                 AppDbContext db,
                 IPasswordHasher<User> passwordHasher,
+                ITokenService tokenService,
                 CancellationToken ct) =>
             {
                 if (string.IsNullOrWhiteSpace(req?.Email) || string.IsNullOrWhiteSpace(req?.Password))
@@ -139,7 +144,7 @@ namespace verifigo_be.Modules.Identity
                 var isSecondary = activeTenantId == SecondaryTenantId;
                 var role = isSecondary ? "ACCOUNTANT" : "OWNER";
                 var permissions = isSecondary ? AccountantPermissions : OwnerPermissions;
-                var accessToken = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64));
+                var accessToken = tokenService.CreateAccessToken(user, activeTenantId, role, expiresAt);
                 var refreshToken = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64));
 
                 SetRefreshCookie(res, refreshToken, now.AddDays(14));
@@ -228,31 +233,56 @@ namespace verifigo_be.Modules.Identity
                     TokenPresent = !string.IsNullOrWhiteSpace(req?.Token)
                 }));
 
-            auth.MapGet("/me", static (HttpRequest httpReq) =>
+            auth.MapGet("/me", static async (
+                ClaimsPrincipal principal,
+                AppDbContext db,
+                CancellationToken ct) =>
             {
-                var requestedTenant = Guid.TryParse(httpReq.Headers["X-Tenant-Id"], out var tid)
-                    ? tid
-                    : DemoTenantId;
-                var isSecondary = requestedTenant == SecondaryTenantId;
+                var subClaim = principal.FindFirstValue(JwtRegisteredClaimNames.Sub)
+                    ?? principal.FindFirstValue(ClaimTypes.NameIdentifier);
 
-                return Results.Ok(new CurrentUserDemoResponse(
+                if (!Guid.TryParse(subClaim, out var userId))
+                    return Results.Unauthorized();
+
+                var user = await db.Users
+                    .AsNoTracking()
+                    .SingleOrDefaultAsync(u => u.Id == userId, ct);
+
+                if (user is null)
+                    return Results.Unauthorized();
+
+                var tidClaim = principal.FindFirstValue("tid");
+                Guid? activeTenantId = Guid.TryParse(tidClaim, out var parsedTid) ? parsedTid : null;
+
+                var isSecondary = activeTenantId == SecondaryTenantId;
+                var role = principal.FindFirstValue(ClaimTypes.Role)
+                    ?? (activeTenantId is null ? null : (isSecondary ? "ACCOUNTANT" : "OWNER"));
+                var permissions = activeTenantId is null
+                    ? []
+                    : (isSecondary ? AccountantPermissions : OwnerPermissions);
+
+                return Results.Ok(new AuthSessionDemoResponse(
+                    AccessToken: string.Empty,
+                    RefreshToken: string.Empty,
+                    ExpiresAt: DateTimeOffset.UtcNow,
                     User: new UserSummaryDemo(
-                        Id: Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
-                        Email: "demo@verifigo.co.nz",
-                        IsVerified: true,
-                        Status: "ACTIVE"
+                        Id: user.Id,
+                        Email: user.Email,
+                        IsVerified: user.IsVerified,
+                        Status: user.Status
                     ),
-                    ActiveTenantId: requestedTenant,
-                    Role: isSecondary ? "ACCOUNTANT" : "OWNER",
-                    MembershipStatus: "ACTIVE",
-                    Permissions: isSecondary ? AccountantPermissions : OwnerPermissions,
+                    ActiveTenantId: activeTenantId,
+                    Role: role,
+                    MembershipStatus: activeTenantId is null ? null : "ACTIVE",
+                    Permissions: permissions,
                     Memberships:
                     [
                         new MembershipSummaryDemo(DemoTenantId, "Demo NZ Accounting Ltd", "NZ", "ACTIVE", "OWNER", "ACTIVE"),
-                        new MembershipSummaryDemo(SecondaryTenantId, "Otahuhu Retail Group", "NZ", "ACTIVE", "ACCOUNTANT", "ACTIVE")
+            new MembershipSummaryDemo(SecondaryTenantId, "Otahuhu Retail Group", "NZ", "ACTIVE", "ACCOUNTANT", "ACTIVE")
                     ]
                 ));
-            });
+            })
+            .RequireAuthorization();
 
             var tenants = app.MapGroup("/api/tenants").WithTags("Tenants");
 

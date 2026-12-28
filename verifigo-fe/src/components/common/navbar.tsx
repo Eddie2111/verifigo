@@ -26,7 +26,7 @@ export default function Navbar() {
 
           <div className="flex items-center gap-2.5">
             <Link
-              href="/login"
+              href="/auth/login"
               className="inline-flex h-9 items-center justify-center rounded-md px-3.5 text-sm font-medium text-muted-foreground hover:bg-accent hover:text-accent-foreground"
             >
               Sign in
